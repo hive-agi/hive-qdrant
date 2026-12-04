@@ -103,6 +103,51 @@
                   "could not be named; collection provenance unguarded:" (ex-message t))
         nil))))
 
+(host/defsoft host-config-value
+  'hive-mcp.config.core/get-config-value
+  :absent (constantly nil)
+  :doc "Read a dotted key from the host config (hive-mcp's config.edn).
+   Soft-resolved: absent host answers nil, and the defaults apply.")
+
+(def payload-index-on-disk-defaults
+  "Whether a slot's keyword payload indexes are created on disk, when
+   neither the addon config nor the host config says. On for :carto (the
+   carto-snippets collection, millions of points: its in-RAM keyword indexes
+   were gigabytes of qdrant's resident set); every other slot keeps the
+   in-RAM indexes it always had."
+  {:carto true})
+
+(defn- ->bool
+  "V as a boolean when it reads as one (true/false or their strings), else nil."
+  [v]
+  (cond
+    (boolean? v) v
+    (string? v)  (case (.toLowerCase ^String (.trim ^String v)) "true" true "false" false nil)
+    :else        nil))
+
+(defn- payload-index-on-disk?
+  "Whether SLOT creates its keyword payload indexes on disk. Precedence:
+
+     1. :payload-index-on-disk? in the addon CONFIG (manifest / init config)
+     2. services.<slot>-store.payload-index-on-disk? in the host config, read
+        through LOOKUP (dotted key -> value), the naming of the other
+        services.carto-store.* keys
+     3. `payload-index-on-disk-defaults` (true for :carto, false otherwise)
+
+   Only creates of missing indexes and `store/rebuild-payload-index!` act on
+   it: an existing index is never rebuilt at boot."
+  ([config slot] (payload-index-on-disk? config slot host-config-value))
+  ([config slot lookup]
+   (let [host-key (str "services." (name slot) "-store.payload-index-on-disk?")
+         v        (->> [(:payload-index-on-disk? config)
+                        (try (lookup host-key) (catch Throwable _ nil))]
+                       (map ->bool)
+                       (remove nil?)
+                       first)]
+     (if (some? v)
+       v
+       (boolean (get payload-index-on-disk-defaults slot false))))))
+
 (defn- make-embedder
   "Build the injected snippet embedder for a slot, or nil.
 
@@ -197,10 +242,12 @@
                                 ;; of the typed QdrantConfig surface.
                                 (select-keys config [:vector-size :distance]))
                 space    (embedding-space (:embed-type config))
-                resolved (cond-> resolved space (assoc :embedding-space space))
+                resolved (cond-> (assoc resolved :payload-index-on-disk?
+                                        (payload-index-on-disk? config slot))
+                           space (assoc :embedding-space space))
                 embedder (make-embedder (:embed-type config))
                 store    (store/create-store
-                          (cond-> (select-keys resolved [:host :port :collection-name :api-key :tls? :vector-size :distance :read-deadline-ms :search-deadline-ms :write-deadline-ms])
+                          (cond-> (select-keys resolved [:host :port :collection-name :api-key :tls? :vector-size :distance :read-deadline-ms :search-deadline-ms :write-deadline-ms :payload-index-on-disk?])
                             embedder (assoc :embedder embedder)))
                 result   (mem-proto/connect! store resolved)]
             (if (:success? result)

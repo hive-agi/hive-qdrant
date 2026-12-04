@@ -52,7 +52,7 @@
 (deftest reopen-with-the-same-space-is-admitted
   (let [c (fake/client)]
     (connect/ensure-collection! {:client c} (cfg qwen))
-    (is (nil? (connect/ensure-collection! {:client c} (cfg qwen))))
+    (is (map? (connect/ensure-collection! {:client c} (cfg qwen))))
     (is (= 1 (fake/create-calls c)) "the reopen sends no create")))
 
 (deftest reopen-with-another-digest-is-refused
@@ -77,7 +77,7 @@
 (deftest legacy-collection-is-admitted
   (testing "a collection created before stamping (no metadata) is admitted, not refused"
     (let [c (fake/seed-collection! (fake/client) "space_test" {})]
-      (is (nil? (connect/ensure-collection! {:client c} (cfg qwen))))
+      (is (map? (connect/ensure-collection! {:client c} (cfg qwen))))
       (is (zero? (fake/create-calls c)))
       (is (= {} (stamp-of c)) "a legacy collection is reported, never silently stamped"))))
 
@@ -99,4 +99,4 @@
         client (reify hive_qdrant.fake_qdrant.IFakeQdrant
                  (collectionExistsAsync [_ coll] (.collectionExistsAsync c coll))
                  (getCollectionInfoAsync [_ _] (throw (RuntimeException. "INTERNAL: boom"))))]
-    (is (nil? (connect/ensure-collection! {:client client} (cfg qwen))))))
+    (is (map? (connect/ensure-collection! {:client client} (cfg qwen))))))

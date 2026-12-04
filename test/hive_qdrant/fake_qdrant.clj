@@ -24,7 +24,8 @@
      (reset! (:client-atom store) {:client c})
      (reset! (:connected?-atom store) true)"
   (:import [io.qdrant.client.grpc Collections$CollectionConfig Collections$CollectionInfo
-            Collections$CreateCollection JsonWithInt$Value
+            Collections$CreateCollection Collections$PayloadIndexParams
+            Collections$PayloadSchemaInfo Collections$PayloadSchemaType JsonWithInt$Value
             Points$DenseVector Points$FacetCounts Points$FacetHit Points$FacetValue
             Points$PointStruct
             Points$RetrievedPoint Points$ScoredPoint Points$ScrollPoints
@@ -44,9 +45,28 @@
   (collectionExistsAsync [collection])
   (getCollectionInfoAsync [collection])
   (createCollectionAsync [request])
-  (deleteCollectionAsync [collection]))
+  (deleteCollectionAsync [collection])
+  (createPayloadIndexAsync [collection field schema-type params wait ordering timeout])
+  (deletePayloadIndexAsync [collection field wait ordering timeout]))
 
 (defn- done [v] (CompletableFuture/completedFuture v))
+
+(defn- schema-info
+  "The PayloadSchemaInfo the fake answers for an index of TYPE created with
+   PARAMS (nil: none), over N points."
+  [type params n]
+  (let [b (-> (Collections$PayloadSchemaInfo/newBuilder)
+              (.setDataType ^Collections$PayloadSchemaType type)
+              (.setPoints (long n)))]
+    (when params (.setParams b ^Collections$PayloadIndexParams params))
+    (.build b)))
+
+(defn- on-disk-of
+  "The on_disk flag PARAMS carries for a keyword index, or nil when unset."
+  [params]
+  (when (and params (.hasKeywordIndexParams ^Collections$PayloadIndexParams params))
+    (let [kw (.getKeywordIndexParams ^Collections$PayloadIndexParams params)]
+      (when (.hasOnDisk kw) (.getOnDisk kw)))))
 
 (defn- point-key
   "The stored-point key for a qdrant PointId: its uuid string."
@@ -102,7 +122,7 @@
       (.setScore (float score))
       .build))
 
-(deftype FakeQdrant [store vector-field collections creates metadata]
+(deftype FakeQdrant [store vector-field collections creates metadata indexes index-calls]
   IFakeQdrant
   (upsertAsync [_ _collection points]
     (swap! store into (map (fn [^Points$PointStruct ps] [(point-key (.getId ps)) ps])) points)
@@ -178,6 +198,10 @@
                 (.setConfig (-> (Collections$CollectionConfig/newBuilder)
                                 (.putAllMetadata (get @metadata collection {}))
                                 .build))
+                (.putAllPayloadSchema
+                 (into {} (map (fn [[field {:keys [type params]}]]
+                                 [field (schema-info type params (count @store))]))
+                       (get @indexes collection {})))
                 .build))
       (throw (RuntimeException. (str "NOT_FOUND: collection " collection)))))
   (createCollectionAsync [_ request]
@@ -191,7 +215,23 @@
     (done nil))
   (deleteCollectionAsync [_ collection]
     (swap! collections disj collection)
+    (swap! indexes dissoc collection)
     (reset! store {})
+    (done nil))
+  (createPayloadIndexAsync [_ collection field schema-type params wait _ordering _timeout]
+    ;; Like qdrant: a create on an indexed field replaces its index.
+    (when-not (contains? @collections collection)
+      (throw (RuntimeException. (str "NOT_FOUND: collection " collection))))
+    (swap! index-calls conj {:op :create :collection collection :field field
+                             :type schema-type :params params
+                             :on-disk (on-disk-of params) :wait wait})
+    (swap! indexes assoc-in [collection field] {:type schema-type :params params})
+    (done nil))
+  (deletePayloadIndexAsync [_ collection field wait _ordering _timeout]
+    (when-not (contains? @collections collection)
+      (throw (RuntimeException. (str "NOT_FOUND: collection " collection))))
+    (swap! index-calls conj {:op :delete :collection collection :field field :wait wait})
+    (swap! indexes update collection dissoc field)
     (done nil)))
 
 (defn client
@@ -202,7 +242,29 @@
    call, see `create-calls`."
   ([] (client {}))
   ([{:keys [vector-field] :or {vector-field :dense}}]
-   (->FakeQdrant (atom {}) vector-field (atom #{}) (atom 0) (atom {}))))
+   (->FakeQdrant (atom {}) vector-field (atom #{}) (atom 0) (atom {}) (atom {}) (atom []))))
+
+(defn seed-index!
+  "Make collection COLL on the fake C hold a payload index on FIELD of
+   SCHEMA-TYPE (a PayloadSchemaType) with PARAMS (nil: none, which is how an
+   in-RAM keyword index was created), as if a previous process had made it.
+   Records no index call."
+  [^FakeQdrant c coll field schema-type params]
+  (swap! (.-indexes c) assoc-in [coll field] {:type schema-type :params params})
+  c)
+
+(defn index-calls
+  "Every payload index create and delete that reached the fake C, in order:
+   {:op :create|:delete :collection :field ...}; a create also carries
+   :type, :params and :on-disk (the keyword params' on_disk, nil if unset)."
+  [^FakeQdrant c]
+  @(.-index-calls c))
+
+(defn reset-index-calls!
+  "Forget the index calls recorded on the fake C."
+  [^FakeQdrant c]
+  (reset! (.-index-calls c) [])
+  c)
 
 (defn metadata
   "The qdrant metadata map (string -> JsonWithInt$Value) collection COLL was
