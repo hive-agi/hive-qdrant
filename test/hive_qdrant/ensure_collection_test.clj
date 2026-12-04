@@ -49,7 +49,10 @@
 
 (deftest failed-probe-create-error-is-swallowed
   (testing "probe and create both failing does not throw out of ensure-collection!"
-    (is (nil? (ensure-collection! {:client (fake/broken-client "boom")} cfg)))))
+    (let [report (ensure-collection! {:client (fake/broken-client "boom")} cfg)]
+      (is (map? report))
+      (testing "the schema cannot be read, so no index request is sent"
+        (is (every? #{:unread} (map :status (vals (:indexes report)))))))))
 
 (deftest unanswered-probe-falls-back-to-create
   (testing "a probe future that never completes is a probe failure, not a hang"
