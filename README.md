@@ -59,6 +59,31 @@ The store slot and the addon id are both parameterizable, so several
 `QdrantAddon` instances can coexist — carto, kanban, and so on — each backed by
 its own collection, and each visible to the addon registry as distinct.
 
+## Payload indexes on disk
+
+The store keeps four keyword payload indexes (`tags`, `type`, `project-id`,
+`content-hash`). qdrant holds a keyword index in RAM unless it was created with
+`on_disk: true`. Whether a slot creates them on disk is, highest first:
+
+1. `:payload-index-on-disk?` in the addon config
+2. `services.<slot>-store.payload-index-on-disk?` in the host config
+   (`services.carto-store.payload-index-on-disk?` for the carto slot)
+3. the default: `true` for `:carto`, `false` for every other slot
+
+Connecting creates the indexes that are missing and never touches one that
+exists. One whose schema is not the wanted one is logged and listed under
+`:payload-indexes :mismatched` in the `connect!` result; it keeps its schema,
+because rebuilding an index over millions of points slows every filter on it
+for minutes. Rebuild one on purpose, one field at a time:
+
+```clojure
+(require '[hive-qdrant.store :as store] '[hive-spi.memory.registry :as reg])
+(store/rebuild-payload-index! (reg/get-store :carto) "tags")                    ; dry run
+(store/rebuild-payload-index! (reg/get-store :carto) "tags" {:i-mean-it true})  ; delete + create on disk
+```
+
+Both answer the schema before and after.
+
 ## License
 
 MIT.

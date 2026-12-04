@@ -16,9 +16,10 @@
             [hive-qdrant.deadline :as deadline]
             [hive-qdrant.space :as espace]
             [taoensso.timbre :as log])
-  (:import [io.qdrant.client.grpc Collections$CreateCollection]
-           [java.util.concurrent Future TimeUnit]
-[java.util.concurrent TimeoutException]))
+  (:import [io.qdrant.client.grpc Collections$CollectionInfo Collections$CreateCollection
+            Collections$KeywordIndexParams Collections$PayloadIndexParams
+            Collections$PayloadSchemaInfo]
+           [java.util.concurrent Future TimeUnit TimeoutException]))
 
 (defn open!
   "Open a qdrant client from the store config CFG ({:host :port :api-key
@@ -43,29 +44,214 @@
   [^Throwable t]
   (or (instance? TimeoutException t) (deadline/deadline-exceeded? t)))
 
-(defn- ensure-payload-indexes!
-  "Create payload indexes used by query-entries. Idempotent: soft-fails
-   when an index already exists. Required fields: tags (keyword), type
-   (keyword), project-id (keyword), content-hash (keyword).
+(def ^:const exists-probe-timeout-ms 5000)
 
-   Each create carries the write deadline (CLIENT-MAP is a write view); one
-   the store does not answer in time is no soft failure, and throws."
+;; =============================================================================
+;; Payload indexes
+;; =============================================================================
+;;
+;; A keyword index qdrant creates without params lives in RAM. On
+;; carto-snippets (4 M points) the four keyword indexes are gigabytes of the
+;; container's resident set, so the store can ask for them on disk
+;; (:payload-index-on-disk? in the store config, which the addon resolves
+;; per slot).
+;;
+;; The ensure path never changes an index that exists: a create on an
+;; indexed field makes qdrant drop and rebuild it, and over millions of
+;; points the filters that index serves are slow until the rebuild is done.
+;; An existing index whose schema is not the wanted one is reported (log and
+;; return value); `rebuild-payload-index!` is the supervised way to change it.
+
+(def payload-index-fields
+  "The payload indexes query-entries and find-duplicate filter on, as
+   [field schema-type] pairs."
+  [["tags" :keyword]
+   ["type" :keyword]
+   ["project-id" :keyword]
+   ["content-hash" :keyword]])
+
+(defn wanted-schema
+  "The schema the store wants for an index of TYPE: {:type :on-disk?}."
+  [type on-disk?]
+  {:type type :on-disk? (boolean on-disk?)})
+
+(defn- index-params
+  "The PayloadIndexParams a create of SCHEMA sends: nil for an in-RAM index
+   (the request the store always sent), keyword params with on_disk for an
+   on-disk keyword index. Throws for an on-disk index of another type: only
+   the keyword one is built here."
+  ^Collections$PayloadIndexParams [{:keys [type on-disk?] :as schema}]
+  (cond
+    (not on-disk?) nil
+    (= :keyword type) (-> (Collections$PayloadIndexParams/newBuilder)
+                          (.setKeywordIndexParams
+                           (-> (Collections$KeywordIndexParams/newBuilder)
+                               (.setOnDisk true)
+                               .build))
+                          .build)
+    :else (throw (ex-info (str "on-disk payload index of type " type " is not supported")
+                          {:error :qdrant/unsupported-index-schema :schema schema}))))
+
+(def ^:private schema-type->keyword
+  (into {} (map (fn [[k v]] [v k])) q-schema/payload-schema-types))
+
+(defn- info->schema
+  "The schema of an existing index, read from its PayloadSchemaInfo:
+   {:type :on-disk? :points}."
+  [^Collections$PayloadSchemaInfo info]
+  (let [params (when (.hasParams info) (.getParams info))
+        kw     (when (and params (.hasKeywordIndexParams params))
+                 (.getKeywordIndexParams params))]
+    {:type     (get schema-type->keyword (.getDataType info) (keyword (str (.getDataType info))))
+     :on-disk? (boolean (and kw (.hasOnDisk kw) (.getOnDisk kw)))
+     :points   (.getPoints info)}))
+
+(defn payload-schema
+  "Boundary: IO. The payload indexes of COLLECTION-NAME as {field schema}
+   (see `info->schema`), read under MS (default `exists-probe-timeout-ms`).
+   CLIENT-MAP is the store's client-map (not a write view). Throws what the
+   read throws."
+  ([client-map collection-name]
+   (payload-schema client-map collection-name exists-probe-timeout-ms))
+  ([client-map collection-name ms]
+   (let [view (deadline/bounded client-map ms)
+         ^Collections$CollectionInfo info
+         (.get ^Future (.getCollectionInfoAsync (:client view) ^String collection-name)
+               (long ms) TimeUnit/MILLISECONDS)]
+     (into {} (map (fn [[f i]] [f (info->schema i)])) (.getPayloadSchemaMap info)))))
+
+(defn- schema-matches? [have want]
+  (= want (select-keys have [:type :on-disk?])))
+
+(defn- create-index!
+  "Send one payload index create of SCHEMA for FIELD through the write view
+   WRITER. wait is left unset, as the store always sent it: qdrant
+   acknowledges and builds the index in the background."
+  [writer collection-name field {:keys [type] :as schema}]
+  (let [schema-type (or (get q-schema/payload-schema-types type)
+                        (throw (ex-info (str "Unknown payload-schema type: " type)
+                                        {:type type :valid (keys q-schema/payload-schema-types)})))]
+    (.get ^Future (.createPayloadIndexAsync (:client writer) collection-name field
+                                            schema-type (index-params schema) nil nil nil))))
+
+(defn- delete-index!
+  "Send one payload index delete for FIELD through the write view WRITER,
+   waiting for qdrant to apply it."
+  [writer collection-name field]
+  (.get ^Future (.deletePayloadIndexAsync (:client writer) collection-name field true nil nil)))
+
+(defn- read-existing-schema
+  "{field schema} of COLLECTION-NAME, or ::unread when it cannot be read.
+   The read waits no longer than a create would (the write deadline
+   CLIENT-MAP was opened with, at most `exists-probe-timeout-ms`); one the
+   store does not answer in time throws :qdrant/unresponsive."
   [client-map collection-name]
-  (doseq [[field type] [[:tags :keyword]
-                        [:type :keyword]
-                        [:project-id :keyword]
-                        [:content-hash :keyword]]]
+  (try
+    (payload-schema client-map collection-name
+                    (min exists-probe-timeout-ms (deadline/write-deadline-ms client-map {})))
+    (catch Throwable t
+      (when (timed-out? t) (throw (unresponsive "payload schema read" t)))
+      (log/warn "hive-qdrant: could not read the payload indexes of" collection-name
+                "- no index is created or changed:" (ex-message t))
+      ::unread)))
+
+(defn- ensure-one-index!
+  "The report row for FIELD: create it when HAVE is nil, else compare."
+  [writer collection-name field have want]
+  (cond
+    (= ::unread have)
+    {:status :unread :want want}
+
+    (nil? have)
     (try
-      (q-schema/payload-index-create! client-map
-                                      {:collection collection-name
-                                       :field      (name field)
-                                       :type       type})
+      (create-index! writer collection-name field want)
+      {:status :created :want want}
       (catch Throwable t
         (when (timed-out? t) (throw (unresponsive "payload index create" t)))
-        (log/debug "payload-index-create! soft-failed for" field
-                   "(likely already exists):" (ex-message t))))))
+        (log/debug "payload index create failed for" field ":" (ex-message t))
+        {:status :failed :want want :error (ex-message t)}))
 
-(def ^:const exists-probe-timeout-ms 5000)
+    (schema-matches? have want)
+    {:status :match :have have :want want}
+
+    :else
+    {:status :mismatch :have have :want want}))
+
+(defn ensure-payload-indexes!
+  "Make sure COLLECTION-NAME has the indexes of `payload-index-fields`.
+
+   A missing index is created with the wanted schema (on disk when ON-DISK?).
+   An existing one is never touched: one that matches is left alone, one
+   that does not is reported (warned once per ensure, and listed under
+   :mismatched) and keeps its schema until `rebuild-payload-index!` changes
+   it. When the schema cannot be read, nothing is created or changed
+   (status :unread): a create on an existing field would rebuild it.
+
+   CLIENT-MAP reads the schema, WRITER (a write view) sends the creates.
+   CREATED? says the collection was created by this ensure, so its schema is
+   known to be empty. Answers:
+
+     {:collection name :on-disk? bool
+      :indexes {field {:status :created|:match|:mismatch|:unread|:failed
+                       :want schema :have schema}}
+      :mismatched [field ...]}"
+  [client-map writer collection-name on-disk? created?]
+  (let [existing (if created? {} (read-existing-schema client-map collection-name))
+        indexes  (into {}
+                       (map (fn [[field type]]
+                              [field (ensure-one-index!
+                                      writer collection-name field
+                                      (if (= ::unread existing) ::unread (get existing field))
+                                      (wanted-schema type on-disk?))]))
+                       payload-index-fields)
+        mismatched (vec (sort (keep (fn [[f r]] (when (= :mismatch (:status r)) f)) indexes)))]
+    (when (seq mismatched)
+      (log/warn "hive-qdrant:" collection-name "payload indexes" mismatched
+                "do not have the wanted schema" (wanted-schema :keyword on-disk?)
+                "- left as they are (a rebuild at boot would slow every filter for minutes);"
+                "rebuild one with hive-qdrant.store/rebuild-payload-index!"))
+    {:collection collection-name
+     :on-disk?   (boolean on-disk?)
+     :indexes    indexes
+     :mismatched mismatched}))
+
+(defn rebuild-payload-index!
+  "Rebuild the payload index on FIELD of COLLECTION-NAME with on_disk true:
+   delete it (when it exists), then create it. Never called at boot.
+
+   A dry run unless :i-mean-it is true: it reads the current schema and
+   answers the plan, sending nothing. Either way it answers
+
+     {:dry-run? bool :collection :field :before schema-or-nil
+      :after schema :plan [{:op :delete} {:op :create :schema}]}
+
+   On a real run :after is the schema read back after the create, or the
+   requested one with :pending? true when qdrant does not show it yet (it
+   builds the index in the background; filters on FIELD are slow until it
+   is done). TYPE defaults to :keyword, the only type built on disk here.
+   CLIENT-MAP is the store's client-map; the writes carry the write
+   deadline of CFG."
+  [client-map {:keys [collection-name field type i-mean-it] :or {type :keyword} :as cfg}]
+  (let [want   (wanted-schema type true)
+        _      (index-params want)
+        before (get (payload-schema client-map collection-name) field)
+        plan   (cond-> []
+                 before (conj {:op :delete :field field})
+                 true   (conj {:op :create :field field :schema want}))
+        base   {:collection collection-name :field field :before before :plan plan}]
+    (if-not (true? i-mean-it)
+      (assoc base :dry-run? true :after want
+             :next "pass :i-mean-it true to delete and recreate the index")
+      (let [writer (deadline/write-client client-map cfg)]
+        (log/warn "hive-qdrant: rebuilding payload index" field "of" collection-name
+                  {:before before :after want})
+        (when before (delete-index! writer collection-name field))
+        (create-index! writer collection-name field want)
+        (let [after (get (payload-schema client-map collection-name) field)]
+          (assoc base :dry-run? false
+                 :after (if (and after (schema-matches? after want))
+                          after
+                          (assoc want :pending? true))))))))
 
 (defn collection-exists?
   "Boundary: IO. Ask qdrant whether COLLECTION-NAME exists. true/false is
@@ -157,20 +343,23 @@
   (if (false? (:reached? client-map))
     (log/warn "hive-qdrant: qdrant unreachable at connect;" collection-name
               "is not ensured, writes go to the replay queue")
-    (let [writer  (deadline/write-client client-map cfg)
-          space   (espace/space-for-distance embedding-space distance)
-          exists? (true? (collection-exists? client-map collection-name))]
-      (if exists?
-        (when space (admit-existing! client-map collection-name space))
-        (try
-          (create-collection! writer {:name        collection-name
-                                      :vector-size vector-size
-                                      :distance    distance
-                                      :space       space})
-          (catch Throwable t
-            (when (timed-out? t) (throw (unresponsive "collection create" t)))
-            (log/debug "collection-create! soft-failed (likely already exists):"
-                       (ex-message t))
-            (when space (admit-existing! client-map collection-name space))
-            nil)))
-      (ensure-payload-indexes! writer collection-name))))
+    (let [writer   (deadline/write-client client-map cfg)
+          space    (espace/space-for-distance embedding-space distance)
+          exists?  (true? (collection-exists? client-map collection-name))
+          created? (if exists?
+                     (do (when space (admit-existing! client-map collection-name space))
+                         false)
+                     (try
+                       (create-collection! writer {:name        collection-name
+                                                   :vector-size vector-size
+                                                   :distance    distance
+                                                   :space       space})
+                       true
+                       (catch Throwable t
+                         (when (timed-out? t) (throw (unresponsive "collection create" t)))
+                         (log/debug "collection-create! soft-failed (likely already exists):"
+                                    (ex-message t))
+                         (when space (admit-existing! client-map collection-name space))
+                         false)))]
+      (ensure-payload-indexes! client-map writer collection-name
+                               (true? (:payload-index-on-disk? cfg)) created?))))

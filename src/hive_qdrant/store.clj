@@ -534,13 +534,17 @@
     (try
       (let [resolved (merge config cfg)
             client   (open-client! resolved)]
-        (try (ensure-collection! client resolved) (catch Throwable t (try (q-client/close! client) (catch Throwable _ nil)) (throw t)))
-        (reset! client-atom client)
-        (reset! connected?-atom true)
-        (circuit/force-reset!)
-        (log/info "hive-qdrant.store connected" {:host (:host resolved)
-                                                  :port (:port resolved)})
-        {:success? true :errors [] :backend "qdrant"})
+        (let [indexes (try (ensure-collection! client resolved)
+                           (catch Throwable t
+                             (try (q-client/close! client) (catch Throwable _ nil))
+                             (throw t)))]
+          (reset! client-atom client)
+          (reset! connected?-atom true)
+          (circuit/force-reset!)
+          (log/info "hive-qdrant.store connected" {:host (:host resolved)
+                                                    :port (:port resolved)})
+          (cond-> {:success? true :errors [] :backend "qdrant"}
+            (map? indexes) (assoc :payload-indexes indexes))))
       (catch Throwable t
         (log/warn "hive-qdrant.store connect! failed:" (ex-message t))
         (reset! connected?-atom false)
@@ -1324,3 +1328,34 @@
                         (atom nil)          ;; client-atom
                         (atom (empty-fallback)) ;; fallback-atom
                         (atom false))))     ;; connected?-atom
+
+(defn rebuild-payload-index!
+  "Supervised rebuild of one payload index of STORE's collection on disk:
+   delete the index on FIELD and create it with on_disk true (see
+   `connect/rebuild-payload-index!`). A dry run unless OPTS carries
+   :i-mean-it true; answers {:dry-run? :collection :field :before :after
+   :plan}. Never called at boot: the ensure path only reports an index whose
+   schema differs.
+
+   STORE may be decorated (the registry holds the decorated store); it is
+   peeled to the QdrantMemoryStore underneath. Throws when it is not
+   connected.
+
+     (rebuild-payload-index! (hive-spi.memory.registry/get-store :carto) \"tags\")
+     (rebuild-payload-index! (hive-spi.memory.registry/get-store :carto) \"tags\"
+                             {:i-mean-it true})"
+  ([store field] (rebuild-payload-index! store field {}))
+  ([store field opts]
+   (let [base (loop [s store]
+                (if (and (not (instance? QdrantMemoryStore s))
+                         (some-> (resolve 'hive-spi.memory.decorate/decorator?) deref (#(% s))))
+                  (recur (@(resolve 'hive-spi.memory.decorate/inner-store) s))
+                  s))
+         {:keys [config client-atom]} base
+         c    (when (instance? QdrantMemoryStore base) @client-atom)]
+     (when-not c
+       (throw (ex-info "rebuild-payload-index!: the store is not a connected qdrant store"
+                       {:error :qdrant/not-connected :store (type base)})))
+     (connect/rebuild-payload-index!
+      c (merge config opts {:collection-name (:collection-name config default-collection)
+                            :field           (name field)})))))
