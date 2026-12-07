@@ -196,7 +196,8 @@
   (upsertAsync [collection points])
   (deleteAsync [collection ids])
   (createCollectionAsync [request])
-  (createPayloadIndexAsync [collection field schema-type params wait ordering timeout]))
+  (createPayloadIndexAsync [collection field schema-type params wait ordering timeout])
+  (deletePayloadIndexAsync [collection field wait ordering timeout]))
 
 (defn- write-view
   "A write-only view of QC whose every call carries the deadline D. It
@@ -214,6 +215,9 @@
       (.createPayloadIndexAsync qc ^String collection ^String field
                                 ^Collections$PayloadSchemaType schema-type
                                 ^Collections$PayloadIndexParams params
+                                ^Boolean wait ^Points$WriteOrderingType ordering d))
+    (deletePayloadIndexAsync [_ collection field wait ordering _timeout]
+      (.deletePayloadIndexAsync qc ^String collection ^String field
                                 ^Boolean wait ^Points$WriteOrderingType ordering d))))
 
 (defn write-client
