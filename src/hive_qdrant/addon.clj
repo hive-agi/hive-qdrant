@@ -158,17 +158,18 @@
    the model is a config-only change (DI). Per-call resolution also makes this
    robust to addon/embedding-service boot order and live config edits. The
    `:carto-snippet` type falls back to the memory lane's default provider
-   (qwen3-embedding:4b, 2560d) — the shared space with memory. Never throws."
+   (qwen3-embedding:4b, 2560d) — the shared space with memory.
+
+   A failed embed THROWS: `store/resolve-vector` turns it into the refusal the
+   caller reads, and that refusal then names the cause (a full queue, a
+   provider that is down) instead of \"embedder returned no vector\". nil means
+   only that no provider is routed for the type."
   [embed-type]
   (when embed-type
     (let [etype (keyword embed-type)]
       (fn [text]
-        (try
-          (when-let [provider (:provider (resolve-provider-for-type etype))]
-            (embed-proto/embed-text provider text))
-          (catch Throwable t
-            (log/debug "carto embed failed (degrading to zero-vec):" (ex-message t))
-            nil))))))
+        (when-let [provider (:provider (resolve-provider-for-type etype))]
+          (embed-proto/embed-text provider text))))))
 
 (defn- drain-queue!
   "Replay the shared write queue against every connected slot, off the

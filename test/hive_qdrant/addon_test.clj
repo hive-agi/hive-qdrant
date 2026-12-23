@@ -5,6 +5,7 @@
    hive-qdrant.store/create-store → always-connect stub, so registry
    registration paths are exercised without a cluster."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [hive-spi.embeddings.ports :as embed-proto]
             [hive-spi.memory.ports :as mem-proto]
             [hive-spi.memory.registry :as mem-reg]
             [hive-qdrant.addon :as addon]
@@ -107,6 +108,22 @@
                                      (stub-store))]
     (let [a (addon/create-addon)]
       (addon-proto/initialize! a {:host ""}))))
+
+(deftest a-failed-embed-keeps-its-cause
+  (let [embedder (#'addon/make-embedder "carto-snippet")
+        failing  (reify embed-proto/EmbeddingProvider
+                   (embed-text [_ _] (throw (ex-info "Embedding chain ran out of time" {}))))]
+    (testing "the refusal names the cause the provider gave"
+      (with-redefs [addon/resolve-provider-for-type (constantly {:provider failing})]
+        (let [refused (:error (#'store/resolve-vector {:embedder embedder :text "x" :stage :add-entry}))]
+          (is (= {:success? false :error :qdrant/embed-failed :stage :add-entry
+                  :message "Embedding chain ran out of time"}
+                 refused)))))
+    (testing "nil means that no provider is routed"
+      (with-redefs [addon/resolve-provider-for-type (constantly nil)]
+        (is (nil? (embedder "x")))))
+    (testing "a slot without an embed-type has no embedder"
+      (is (nil? (#'addon/make-embedder nil))))))
 
 ;; ---- Slot + addon-id parameterization ------------------------------------
 
