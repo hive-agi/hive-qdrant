@@ -142,6 +142,7 @@
   (searchAsync [request])
   (countAsync [collection filter exact])
   (facetAsync [request])
+  (queryBatchAsync [collection requests])
   (collectionExistsAsync [collection])
   (getCollectionInfoAsync [collection]))
 
@@ -165,6 +166,9 @@
       (.countAsync qc ^String collection ^Common$Filter filter ^Boolean exact d))
     (facetAsync [_ request]
       (.facetAsync qc ^Points$FacetCounts request d))
+    (queryBatchAsync [_ collection requests]
+      (let [^Points$ReadConsistency consistency nil]
+        (.queryBatchAsync qc ^String collection ^List requests consistency d)))
     (collectionExistsAsync [_ collection]
       (.collectionExistsAsync qc ^String collection d))
     (getCollectionInfoAsync [_ collection]
