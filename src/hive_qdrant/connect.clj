@@ -15,7 +15,8 @@
   (:require [clj-qdrant.schema :as q-schema]
             [hive-qdrant.deadline :as deadline]
             [hive-qdrant.space :as espace]
-            [taoensso.timbre :as log])
+            [taoensso.timbre :as log]
+            [hive-spi.embeddings.space :as space])
   (:import [io.qdrant.client.grpc Collections$CollectionInfo Collections$CreateCollection
             Collections$KeywordIndexParams Collections$PayloadIndexParams
             Collections$PayloadSchemaInfo]
@@ -363,3 +364,19 @@
                          false)))]
       (ensure-payload-indexes! client-map writer collection-name
                                (true? (:payload-index-on-disk? cfg)) created?))))
+
+(defn recorded-space
+  "Boundary: IO. The EmbeddingSpace the collection CFG names is stamped with,
+   or nil: a legacy collection carries no stamp, CFG names no space to check
+   it against, the store was not reached, or the stamp cannot be read (which
+   is logged). Never throws: it only tells a reader whose vectors these are."
+  [client-map {:keys [collection-name embedding-space]}]
+  (when (and embedding-space (not (false? (:reached? client-map))))
+    (try
+      (space/metadata->space
+       (espace/collection-metadata
+        (deadline/bounded client-map exists-probe-timeout-ms) collection-name))
+      (catch Throwable t
+        (log/warn "hive-qdrant: the embedding space of" collection-name
+                  "is not known to its readers:" (ex-message t))
+        nil))))

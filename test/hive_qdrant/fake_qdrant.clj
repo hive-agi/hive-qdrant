@@ -26,6 +26,7 @@
   (:import [io.qdrant.client.grpc Collections$CollectionConfig Collections$CollectionInfo
             Collections$CreateCollection Collections$PayloadIndexParams
             Collections$PayloadSchemaInfo Collections$PayloadSchemaType JsonWithInt$Value
+            Common$Condition Common$FieldCondition Points$BatchResult Points$QueryPoints
             Points$DenseVector Points$FacetCounts Points$FacetHit Points$FacetValue
             Points$PointStruct
             Points$RetrievedPoint Points$ScoredPoint Points$ScrollPoints
@@ -41,6 +42,7 @@
   (scrollAsync [request])
   (countAsync [collection filter exact])
   (facetAsync [request])
+  (queryBatchAsync [collection requests])
   (deleteAsync [collection ids-or-filter])
   (collectionExistsAsync [collection])
   (getCollectionInfoAsync [collection])
@@ -186,6 +188,34 @@
                              (.setValue (-> (Points$FacetValue/newBuilder) (.setStringValue s) .build))
                              (.setCount (long n))
                              .build)))))))
+  (queryBatchAsync [_ _collection requests]
+    ;; One BatchResult per request, in order: the stored points whose payload
+    ;; satisfies every keyword condition of the request's filter, up to its
+    ;; limit, with their vectors when asked. Honours the filter, unlike
+    ;; search and scroll: which point answers is the whole question here.
+    (done (mapv (fn [^Points$QueryPoints req]
+                  (let [conds (mapv #(.getField ^Common$Condition %) (.. req getFilter getMustList))
+                        hit?  (fn [^Points$PointStruct ps]
+                                (every? (fn [^Common$FieldCondition c]
+                                          (let [v (get (.getPayloadMap ps) (.getKey c))]
+                                            (and v (= (.. c getMatch getKeyword)
+                                                      (.getStringValue ^JsonWithInt$Value v)))))
+                                        conds))
+                        rows  (take (.getLimit req) (filter hit? (vals @store)))]
+                    (-> (Points$BatchResult/newBuilder)
+                        (.addAllResult
+                         ^Iterable
+                         (mapv (fn [^Points$PointStruct ps]
+                                 (let [b (-> (Points$ScoredPoint/newBuilder)
+                                             (.setId (.getId ps))
+                                             (.putAllPayload (.getPayloadMap ps)))]
+                                   (when (.. req getWithVectors getEnable)
+                                     (.setVectors b (.getVectors ^Points$RetrievedPoint
+                                                                 (retrieved vector-field ps))))
+                                   (.build b)))
+                               rows))
+                        .build)))
+                requests)))
   (deleteAsync [_ _collection ids-or-filter]
     (when (instance? List ids-or-filter)
       (swap! store #(apply dissoc % (map point-key ids-or-filter))))
@@ -306,6 +336,7 @@
       (scrollAsync [_ _] (boom))
       (countAsync [_ _ _ _] (boom))
       (facetAsync [_ _] (boom))
+      (queryBatchAsync [_ _ _] (boom))
       (deleteAsync [_ _ _] (boom))
       (collectionExistsAsync [_ _] (boom))
       (createCollectionAsync [_ _] (boom))

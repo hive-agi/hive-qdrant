@@ -39,7 +39,8 @@
             [hive-qdrant.failure :as failure]
             [hive-qdrant.queue :as queue]
             [taoensso.timbre :as log]
-            [hive-qdrant.connect :as connect])
+            [hive-qdrant.connect :as connect]
+            [hive-qdrant.by-hash :as by-hash])
   (:import [io.qdrant.client WithPayloadSelectorFactory]
            [io.qdrant.client.grpc Points$FacetCounts Points$FacetHit Points$FacetValue
             Points$ScrollPoints]
@@ -99,8 +100,16 @@
                 payload field with its point count, exactly, over the gRPC
                 facet under the read deadline and the circuit breaker. It
                 never answers a truncated list: more values than :limit
-                throws :qdrant/distinct-values-truncated."
-  [:embed-text :distinct-values])
+                throws :qdrant/distinct-values-truncated.
+
+   :vectors-by-content-hash  query-entries given :content-hashes answers, in
+                one round trip, at most one row per hash, each with the
+                point's vector under :embedding (see `rows-by-hash`), so a
+                caller can copy the vector of content it has already paid
+                to embed. store-status names the vectors' width
+                (:vector-size) and, when the collection is stamped, the
+                space they live in (:embedding-space)."
+  [:embed-text :distinct-values :vectors-by-content-hash])
 
 (defn- transient-key?
   "True for a key that lands in the payload field \"embed-text\", or in a
@@ -499,6 +508,8 @@
 ;; Store record
 ;; =============================================================================
 
+(declare rows-by-hash)
+
 (defn- health-report
   "Health of a store whose connected flag is CONNECTED? and whose client-map
    is CLIENT-MAP, for collection COLLECTION. Healthy only when connected AND
@@ -538,7 +549,7 @@
                            (catch Throwable t
                              (try (q-client/close! client) (catch Throwable _ nil))
                              (throw t)))]
-          (reset! client-atom client)
+          (reset! client-atom (assoc client :recorded-space (connect/recorded-space client resolved)))
           (reset! connected?-atom true)
           (circuit/force-reset!)
           (log/info "hive-qdrant.store connected" {:host (:host resolved)
@@ -685,9 +696,19 @@
     ;; (filter/projection/decode), Utility (coercion) — live as private
     ;; defns above the defrecord. The method body only chooses live vs
     ;; fallback and threads decoded data through the pure pipeline.
-    [_this {:keys [exclude-tags limit order-by] :or {limit 100} :as opts}]
-    (let [collection-name (:collection-name config default-collection)]
-      (if-let [c @client-atom]
+    ;; :content-hashes is another question (one row per hash, with its
+    ;; vector) and takes none of the other filters: see `rows-by-hash`.
+    [_this {:keys [exclude-tags limit order-by content-hashes] :or {limit 100} :as opts}]
+    (let [collection-name (:collection-name config default-collection)
+          c               @client-atom]
+      (cond
+        (and content-hashes c)
+        (resilient #(rows-by-hash (deadline/read-client c config) collection-name opts))
+
+        ;; the fallback holds no vectors
+        content-hashes []
+
+        c
         (resilient
          (fn []
            (-> (scroll-collection! (deadline/read-client c config) collection-name limit
@@ -696,7 +717,8 @@
                :points
                (exclude-tagged exclude-tags)
                (points->ordered-entries order-by))))
-        (query-fallback! fallback-atom limit order-by))))
+
+        :else (query-fallback! fallback-atom limit order-by))))
 
   ;; ---- Semantic search -----------------------------------------------------
 
@@ -803,13 +825,15 @@
   ;; ---- Store management ----------------------------------------------------
 
   (store-status [_this]
-    {:backend         "qdrant"
-     :connected?      (boolean @connected?-atom)
-     :collection-name (:collection-name config default-collection)
-     :vector-size     (:vector-size config default-vector-size)
-     :circuit         (:state (circuit/state))
-     :queue           (queue/stats)
-     :capabilities    capabilities})
+    (let [space (:recorded-space @client-atom)]
+      (cond-> {:backend         "qdrant"
+               :connected?      (boolean @connected?-atom)
+               :collection-name (:collection-name config default-collection)
+               :vector-size     (:vector-size config default-vector-size)
+               :circuit         (:state (circuit/state))
+               :queue           (queue/stats)
+               :capabilities    capabilities}
+        space (assoc :embedding-space space))))
 
   (reset-store! [_this]
     (reset! fallback-atom (empty-fallback))
@@ -933,8 +957,8 @@
   (some-> xs vec not-empty))
 
 (defn- retrieved-vector
-  "The stored vector of a raw RetrievedPoint as a float vector, or nil when
-   the point carries none.
+  "The stored vector of a raw RetrievedPoint or ScoredPoint as a float
+   vector, or nil when the point carries none.
 
    qdrant answers a retrieve with the vector on VectorOutput's `dense` field
    and leaves the deprecated `data` field empty (probed on qdrant 1.17.1), so
@@ -953,6 +977,19 @@
              (catch Throwable _ nil))
         (try (float-list->vec (.getDataList vo))
              (catch Throwable _ nil)))))
+
+(defn- rows-by-hash
+  "Boundary: IO. What query-entries answers for :content-hashes: at most one
+   entry per hash of OPTS, projected as any query is, always with its
+   :content-hash and with the point's vector under :embedding. Which of a
+   hash's points answers is qdrant's choice."
+  [client collection-name {:keys [content-hashes] :as opts}]
+  (into []
+        (keep (fn [point]
+                (when-let [v (retrieved-vector point)]
+                  (assoc (point->entry (q-api/point->map point)) :embedding v))))
+        (by-hash/points! client collection-name content-hashes
+                         (distinct (conj (build-payload-keys opts) "content-hash")))))
 
 (defn- re-embeds?
   "True when `updates` changes what the point's vector is computed from: its
