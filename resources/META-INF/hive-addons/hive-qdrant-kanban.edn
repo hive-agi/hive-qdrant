@@ -19,12 +19,17 @@
  ;; collection; hive_kanban recreated at 2560d on 2026-07-20). Kanban
  ;; list/move/get/delete/stats queries hit payload indexes only
  ;; (tags/type/project-id) — no vector distance compute on the hot path.
+ ;;
+ ;; :keep-vector-on-embed-failure?: a card is addressed by id and tags, so a
+ ;; move whose embed failed still lands, on the stored vector and marked
+ ;; :embedding-stale; the next update that embeds clears the mark.
  :addon/config       {:collection-name "hive_kanban"
                       :registry-key    :kanban
                       :embed-type      :kanban
                       :vector-size     2560
                       :distance        :cosine
-                      :outbox? true}
+                      :outbox? true
+                      :keep-vector-on-embed-failure? true}
  :addon/capabilities #{:vector-search :health-reporting}
  :addon/dependencies #{}
  :addon/description  "Qdrant vector DB backend for :kanban IMemoryStore slot (kanban tasks — decouples from milvus hot path)."

@@ -508,7 +508,7 @@
 ;; Store record
 ;; =============================================================================
 
-(declare rows-by-hash)
+(declare rows-by-hash write-on-stored-vector!)
 
 (defn- health-report
   "Health of a store whose connected flag is CONNECTED? and whose client-map
@@ -676,9 +676,21 @@
                 existing)
 
               :else
-              (let [merged (merge existing updates {:id id})
+              (let [merged (-> (merge existing updates {:id id})
+                               (dissoc :embedding-stale))
                     r      (proto/add-entry! this merged)]
-                (if (string? r) (strip-transient merged) r)))))))
+                (cond
+                  (string? r)
+                  (strip-transient merged)
+
+                  ;; an update that leaves no text to embed stays refused:
+                  ;; the embedder did not fail, the content would be blanked
+                  (and (:keep-vector-on-embed-failure? config)
+                       (= :qdrant/embed-failed (:error r))
+                       (some? (entry-embed-text merged)))
+                  (write-on-stored-vector! this merged r queue-op)
+
+                  :else r)))))))
 
   (delete-entry! [_this id]
     (resilient
@@ -977,6 +989,31 @@
              (catch Throwable _ nil))
         (try (float-list->vec (.getDataList vo))
              (catch Throwable _ nil)))))
+
+(defn- write-on-stored-vector!
+  "Write ENTRY, whose embed failed with REFUSAL, onto the vector its point
+   already carries, marked :embedding-stale so a reader can tell the vector
+   describes an older text. Answers the entry as written; REFUSAL when the
+   point carries no vector; queues QUEUE-OP on a transient transport failure,
+   as any write does. For slots with :keep-vector-on-embed-failure? only."
+  [{:keys [client-atom config]} entry refusal queue-op]
+  (resilient
+   (fn []
+     (let [c    @client-atom
+           coll (:collection-name config default-collection)
+           v    (some-> c
+                        (deadline/read-client config)
+                        (q-api/get-points :collection coll :ids [(->uuid-id (:id entry))])
+                        :points first retrieved-vector)]
+       (if v
+         (let [stale (assoc (strip-transient entry) :embedding-stale true)]
+           (log/warn "hive-qdrant update-entry!: embed failed, stored vector kept:"
+                     (:message refusal) {:id (:id entry) :collection coll})
+           (q-api/upsert-points (deadline/write-client c config)
+                                :collection coll :points [(entry->point stale v)])
+           stale)
+         refusal)))
+   queue-op))
 
 (defn- rows-by-hash
   "Boundary: IO. What query-entries answers for :content-hashes: at most one
