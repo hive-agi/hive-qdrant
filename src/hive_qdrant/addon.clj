@@ -249,7 +249,9 @@
                 embedder (make-embedder (:embed-type config))
                 store    (store/create-store
                           (cond-> (select-keys resolved [:host :port :collection-name :api-key :tls? :vector-size :distance :read-deadline-ms :search-deadline-ms :write-deadline-ms :payload-index-on-disk?])
-                            embedder (assoc :embedder embedder)))
+                            embedder (assoc :embedder embedder)
+                            (:keep-vector-on-embed-failure? config)
+                            (assoc :keep-vector-on-embed-failure? true)))
                 result   (mem-proto/connect! store resolved)]
             (if (:success? result)
               (let [outbox (wire-replay! store (:collection-name resolved) config)]
